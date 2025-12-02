@@ -1,0 +1,275 @@
+// prisma/schema.prisma
+// Multi-tenant Shopify data ingestion schema
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ============================================================================
+// TENANT MANAGEMENT
+// ============================================================================
+
+model Tenant {
+  id                String    @id @default(cuid())
+  name              String    // e.g., "John's Fashion Store"
+  shopUrl           String    @unique // e.g., "john-fashion.myshopify.com"
+  shopifyShopId     String    @unique // Shopify's shop ID
+  accessToken       String    @db.Text // Encrypted in production
+  
+  // Installation metadata
+  installedAt       DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  isActive          Boolean   @default(true)
+  lastSyncAt        DateTime?
+  syncStatus        String    @default("pending") // pending, syncing, completed, failed
+  
+  // Relations
+  customers         Customer[]
+  orders            Order[]
+  products          Product[]
+  events            Event[]
+  tenantUsers       TenantUser[]
+  syncLogs          SyncLog[]
+
+  @@index([shopUrl])
+  @@index([isActive])
+}
+
+model TenantUser {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  email     String
+  role      String   @default("viewer") // admin, editor, viewer
+  
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@index([email])
+}
+
+// ============================================================================
+// CUSTOMERS
+// ============================================================================
+
+model Customer {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  // Shopify data
+  shopifyCustomerId String   @db.VarChar(255)
+  email             String
+  firstName         String?
+  lastName          String?
+  phone             String?
+  
+  // Customer metrics
+  totalSpent        Float    @default(0)
+  orderCount        Int      @default(0)
+  
+  // Profile
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  lastOrderAt       DateTime?
+  
+  // Relations
+  orders            Order[]
+
+  @@unique([tenantId, shopifyCustomerId])
+  @@index([tenantId])
+  @@index([email])
+  @@index([totalSpent]) // For "top customers" queries
+  @@index([createdAt])
+}
+
+// ============================================================================
+// ORDERS
+// ============================================================================
+
+model Order {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  customerId        String
+  customer          Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  
+  // Shopify data
+  shopifyOrderId    String   @db.VarChar(255)
+  orderNumber       Int
+  
+  // Order details
+  totalPrice        Float
+  subtotalPrice     Float
+  taxPrice          Float
+  shippingPrice     Float
+  currency          String   @default("USD")
+  status            String   // pending, completed, cancelled, etc.
+  financialStatus   String   // authorized, pending, paid, voided, partially_paid, partially_refunded, refunded, etc.
+  
+  // Dates
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  processedAt       DateTime?
+  
+  // Shipping
+  shippingAddress   String?  @db.Text
+  billingAddress    String?  @db.Text
+  
+  // Relations
+  lineItems         OrderLineItem[]
+
+  @@unique([tenantId, shopifyOrderId])
+  @@index([tenantId])
+  @@index([customerId])
+  @@index([status])
+  @@index([createdAt])
+  @@index([totalPrice])
+}
+
+model OrderLineItem {
+  id                String   @id @default(cuid())
+  orderId           String
+  order             Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  
+  // Product reference
+  productId         String?
+  product           Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  
+  // Line item details
+  shopifyLineItemId String   @db.VarChar(255)
+  title             String
+  quantity          Int
+  price             Float
+  
+  createdAt         DateTime @default(now())
+
+  @@unique([orderId, shopifyLineItemId])
+  @@index([orderId])
+  @@index([productId])
+}
+
+// ============================================================================
+// PRODUCTS
+// ============================================================================
+
+model Product {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  // Shopify data
+  shopifyProductId  String   @db.VarChar(255)
+  title             String
+  description       String?  @db.Text
+  
+  // Pricing
+  minPrice          Float?
+  maxPrice          Float?
+  
+  // Product info
+  variantCount      Int      @default(1)
+  imageUrl          String?
+  
+  // Metrics
+  totalOrders       Int      @default(0)
+  totalQuantity     Int      @default(0)
+  
+  // Dates
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  publishedAt       DateTime?
+  
+  // Relations
+  lineItems         OrderLineItem[]
+
+  @@unique([tenantId, shopifyProductId])
+  @@index([tenantId])
+  @@index([totalOrders])
+  @@index([createdAt])
+}
+
+// ============================================================================
+// EVENTS (Bonus: Cart Abandonment, Checkout Started, etc.)
+// ============================================================================
+
+model Event {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  // Event details
+  eventType         String   // cart_abandoned, checkout_started, payment_failed, order_completed
+  customerId        String?
+  orderId           String?
+  
+  // Event data (JSON for flexibility)
+  data              Json?
+  
+  createdAt         DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([eventType])
+  @@index([createdAt])
+}
+
+// ============================================================================
+// SYNC LOGS & MONITORING
+// ============================================================================
+
+model SyncLog {
+  id                String   @id @default(cuid())
+  tenantId          String
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  // Sync info
+  syncType          String   // customers, orders, products, full
+  status            String   // started, completed, failed
+  
+  // Metrics
+  recordsProcessed  Int      @default(0)
+  recordsFailed     Int      @default(0)
+  duration          Int?     // milliseconds
+  
+  // Error tracking
+  errorMessage      String?  @db.Text
+  
+  createdAt         DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ============================================================================
+// AUDIT LOGS (Optional: Track all changes for compliance)
+// ============================================================================
+
+model AuditLog {
+  id                String   @id @default(cuid())
+  tenantId          String
+  
+  // Action details
+  action            String   // created, updated, deleted
+  entityType        String   // customer, order, product
+  entityId          String
+  
+  // Changes
+  oldData           Json?
+  newData           Json?
+  
+  createdAt         DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([entityType])
+  @@index([createdAt])
+}
